@@ -1,12 +1,12 @@
 # TODO microservices on VKS with the VCF Secret Store
 
-A two-service TODO app: **frontend** (nginx + vanilla JS) and **backend** (Python/Flask REST API) with a lightweight **PostgreSQL 16-alpine** database. The database username and password live only in the **VCF Secret Store Service** on the Supervisor. The **Vault Injector** add-on puts them into pods as in-memory files. They never appear in images, Git, Kubernetes Secrets or env vars.
+A two-service TODO app: **frontend** (nginx + vanilla JS) and **backend** (Go REST API, `net/http` + pgx) with a lightweight **PostgreSQL 16-alpine** database. The database username and password live only in the **VCF Secret Store Service** on the Supervisor. The **Vault Injector** add-on puts them into pods as in-memory files. They never appear in images, Git, Kubernetes Secrets or env vars.
 
 ```
  Browser ──► todo-frontend (nginx :8080, LB Service :80)
                 │  /api/*  (reverse proxy)
                 ▼
-            todo-backend (Flask/gunicorn :8000) ──► todo-db (Postgres :5432, StatefulSet + PVC)
+            todo-backend (Go :8000)        ──► todo-db (Postgres :5432, StatefulSet + PVC)
                 ▲                                        ▲
       /vault/secrets/db-username|db-password   /vault/secrets/db-username|db-password
                 └───────── Vault Agent (injected) ───────┘
@@ -19,11 +19,11 @@ A two-service TODO app: **frontend** (nginx + vanilla JS) and **backend** (Pytho
 
 | Path | What it is |
 |---|---|
-| `backend/` | `app.py`, `requirements.txt`, multi-stage `Dockerfile` (non-root UID 10001) |
+| `backend/` | Go service: `main.go`, `server.go` (HTTP), `store.go` (pgx), `credentials.go`, `server_test.go`; multi-stage `Dockerfile` → distroless, non-root UID 10001 |
 | `frontend/` | `index.html`, `app.js`, `styles.css`, nginx template, `Dockerfile` (nginx-unprivileged, UID 101) |
 | `supervisor/keyvaluesecret.yaml` | `KeyValueSecret` applied in the **Supervisor** namespace |
 | `k8s/` | VKS manifests: namespace, SAs + token secrets, Postgres, backend, frontend, NetworkPolicies |
-| `scripts/` | `env.example`, `build-push.sh`, `create-secret.sh`, `render.sh`, `deploy.sh` |
+| `scripts/` | `env.example`, `build-push.sh`, `vendor-go-deps.sh`, `create-secret.sh`, `render.sh`, `deploy.sh` |
 | `docker-compose.yaml` + `local-secrets/` | Local run using the same `/vault/secrets` file layout |
 
 ## How the secret flows
@@ -34,7 +34,7 @@ A two-service TODO app: **frontend** (nginx + vanilla JS) and **backend** (Pytho
    - `agent-inject: "true"`, `role`, `auth-path: auth/kubernetes-<ns>-<cluster>`
    - `agent-inject-secret-db-username` and `agent-inject-secret-db-password`, each with a template that renders just the value. The result is `/vault/secrets/db-username` and `/vault/secrets/db-password`.
 4. **Postgres** reads them through `POSTGRES_USER_FILE` and `POSTGRES_PASSWORD_FILE` on first init. It uses `agent-pre-populate-only` (init container, no sidecar).
-5. **Backend** reads the same files. It keeps the agent **sidecar** so rotated values are re-rendered. On a password-auth failure the app re-reads the files and rebuilds its pool automatically.
+5. **Backend** reads the same files. It keeps the agent **sidecar** so rotated values are re-rendered. The pgx pool's `BeforeConnect` hook re-reads the files for **every new connection**, and connections are recycled every 30 minutes, so a rotated password is picked up without a restart.
 
 ## Prerequisites
 
@@ -82,9 +82,9 @@ Set `VAULT_ROLE` to whatever that returns, then re-run `./scripts/deploy.sh`.
 ```bash
 kubectl -n todo-app get pods            # backend: 2/2 (app + vault-agent), db: 1/1 (+ init done)
 kubectl -n todo-app logs deploy/todo-backend -c vault-agent-init
-kubectl -n todo-app exec deploy/todo-backend -c backend -- ls -l /vault/secrets
-kubectl -n todo-app logs deploy/todo-backend -c backend | grep "Loaded database credentials"
-# expect: "from secret-store files (user=todo)"
+kubectl -n todo-app exec deploy/todo-backend -c vault-agent -- ls -l /vault/secrets   # backend image is distroless (no shell)
+kubectl -n todo-app logs deploy/todo-backend -c backend | grep "credentials found"
+# expect: "source":"secret-store files"
 kubectl get secret -n todo-app          # no DB-password Secret exists - only SA tokens
 ```
 
@@ -97,6 +97,7 @@ kubectl get secret -n todo-app          # no DB-password Secret exists - only SA
 | Agent can't reach Secret Store | Check egress from the VKS node network to the Supervisor Secret Store endpoint; the NetworkPolicies here leave egress open on purpose |
 | Secret Store reports `Couldn't read secrets: permission denied` | Supervisor VIP cert mismatch in OpenBao k8s auth. See Broadcom KB 415914 |
 | Backend `503` on `/readyz` | DB not ready yet, or credentials differ from what the DB was initialised with |
+| Backend exits at start with `database credentials unavailable` | No files in `/vault/secrets` - injection annotations not applied (check the pod has a `vault-agent-init` container) |
 
 ## Rotating the password
 
@@ -104,7 +105,32 @@ Postgres only applies `POSTGRES_PASSWORD_FILE` when the data volume is empty. To
 
 1. `ALTER ROLE todo WITH PASSWORD '<new>';` inside the DB.
 2. Update the `KeyValueSecret` (`./scripts/create-secret.sh`).
-3. The backend's vault-agent sidecar re-renders the file. The next failed auth triggers a credential reload, or `kubectl rollout restart deploy/todo-backend` to force it.
+3. The backend's vault-agent sidecar re-renders the file, and new DB connections use it straight away. Existing connections are recycled within 30 minutes; `kubectl rollout restart deploy/todo-backend` forces it immediately.
+
+## Building the backend (Go modules)
+
+First time, on any machine with Go 1.24+ and internet access, run `./scripts/vendor-go-deps.sh`. It creates `backend/go.sum` (commit this file, it pins the dependency hashes) and `backend/vendor/`. If `go.sum` is missing, the Dockerfile runs `go mod tidy` during the build. That works, but builds are less reproducible.
+
+If the build can't reach `proxy.golang.org`, pick one:
+
+```bash
+# A. Corporate proxy (Docker forwards these build args automatically)
+docker build --build-arg HTTPS_PROXY=http://proxy.corp:3128 --build-arg HTTP_PROXY=http://proxy.corp:3128 \
+             --build-arg NO_PROXY=localhost,127.0.0.1,.corp -t todo-backend backend
+
+# B. Internal Go module mirror (Artifactory / Nexus / Athens)
+docker build --build-arg GOPROXY=https://artifactory.corp/api/go/go-remote \
+             --build-arg GOSUMDB=off -t todo-backend backend     # GOSUMDB=off only if sum.golang.org is unreachable
+
+# C. Fully offline: copy backend/vendor/ (from vendor-go-deps.sh) to the build host
+docker build -t todo-backend backend    # detects vendor/ and builds without network
+```
+
+`scripts/build-push.sh` passes `HTTP(S)_PROXY`, `NO_PROXY`, `GOPROXY` and `GOSUMDB` through automatically when they're set. The image build also runs `go test ./...`. The tests need no database.
+
+The runtime image is `gcr.io/distroless/static-debian12:nonroot`: no shell, about 9 MB binary. If `gcr.io` is blocked, mirror it into Harbor, or switch the final stage to `FROM scratch` (the binary is static).
+
+Note: a proxy at `127.0.0.1`/`localhost` (in `~/.docker/config.json` or the daemon config) means the *container itself* inside a build. Use the host's real IP or `host.docker.internal`, or add `--network=host`.
 
 ## Local run
 
