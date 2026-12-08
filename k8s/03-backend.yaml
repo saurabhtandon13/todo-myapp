@@ -1,0 +1,133 @@
+# -----------------------------------------------------------------------------
+# Backend API. Reads DB credentials from /vault/secrets/* rendered by the
+# Vault Agent from the VCF Secret Store. A long-running agent sidecar keeps the
+# files in sync, and the app reloads them automatically on an auth failure.
+# -----------------------------------------------------------------------------
+apiVersion: v1
+kind: Service
+metadata:
+  name: todo-backend
+  namespace: todo-app
+  labels:
+    app.kubernetes.io/name: todo-backend
+    app.kubernetes.io/part-of: todo-app
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: todo-backend
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: todo-backend
+  namespace: todo-app
+  labels:
+    app.kubernetes.io/name: todo-backend
+    app.kubernetes.io/component: api
+    app.kubernetes.io/part-of: todo-app
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: todo-backend
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: todo-backend
+        app.kubernetes.io/component: api
+        app.kubernetes.io/part-of: todo-app
+      annotations:
+        # ---- VCF Secret Store injection (Vault Injector add-on) ----
+        vault.hashicorp.com/agent-inject: "true"
+        vault.hashicorp.com/role: "${VAULT_ROLE}"
+        vault.hashicorp.com/auth-path: "auth/kubernetes-${VKS_NAMESPACE}-${VKS_CLUSTER}"
+        vault.hashicorp.com/agent-inject-secret-db-username: "secret/data/${VKS_NAMESPACE}/${VKS_CLUSTER}-todo-db-creds"
+        vault.hashicorp.com/agent-inject-template-db-username: |
+          {{- with secret "secret/data/${VKS_NAMESPACE}/${VKS_CLUSTER}-todo-db-creds" -}}
+          {{ .Data.data.username }}
+          {{- end -}}
+        vault.hashicorp.com/agent-inject-secret-db-password: "secret/data/${VKS_NAMESPACE}/${VKS_CLUSTER}-todo-db-creds"
+        vault.hashicorp.com/agent-inject-template-db-password: |
+          {{- with secret "secret/data/${VKS_NAMESPACE}/${VKS_CLUSTER}-todo-db-creds" -}}
+          {{ .Data.data.password }}
+          {{- end -}}
+        vault.hashicorp.com/agent-inject-perms-db-username: "0440"
+        vault.hashicorp.com/agent-inject-perms-db-password: "0440"
+        vault.hashicorp.com/agent-run-as-group: "10001"
+        # Small sidecar footprint
+        vault.hashicorp.com/agent-requests-cpu: "25m"
+        vault.hashicorp.com/agent-requests-mem: "32Mi"
+        vault.hashicorp.com/agent-limits-cpu: "100m"
+        vault.hashicorp.com/agent-limits-mem: "64Mi"
+    spec:
+      serviceAccountName: todo-backend
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: backend
+          image: ${REGISTRY}/todo-backend:${IMAGE_TAG}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: DB_HOST
+              value: todo-db
+            - name: DB_PORT
+              value: "5432"
+            - name: DB_NAME
+              value: todos
+            - name: SECRETS_DIR
+              value: /vault/secrets
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: sa-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: sa-token
+          secret:
+            secretName: todo-backend-token

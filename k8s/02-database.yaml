@@ -1,0 +1,141 @@
+# -----------------------------------------------------------------------------
+# Lightweight database: PostgreSQL 16 (alpine) as a single-replica StatefulSet.
+#
+# The DB superuser name and password come from the VCF Secret Store. The Vault
+# Agent init container renders them to /vault/secrets/db-username and
+# /vault/secrets/db-password BEFORE postgres starts, and the official image
+# reads them via POSTGRES_USER_FILE / POSTGRES_PASSWORD_FILE.
+#
+# Note: Postgres only applies these on FIRST init of an empty data volume.
+# To rotate later, ALTER ROLE inside the DB first, then update the secret.
+# -----------------------------------------------------------------------------
+apiVersion: v1
+kind: Service
+metadata:
+  name: todo-db
+  namespace: todo-app
+  labels:
+    app.kubernetes.io/name: todo-db
+    app.kubernetes.io/part-of: todo-app
+spec:
+  clusterIP: None            # headless, stable DNS for the StatefulSet
+  selector:
+    app.kubernetes.io/name: todo-db
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: todo-db
+  namespace: todo-app
+  labels:
+    app.kubernetes.io/name: todo-db
+    app.kubernetes.io/component: database
+    app.kubernetes.io/part-of: todo-app
+spec:
+  serviceName: todo-db
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: todo-db
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: todo-db
+        app.kubernetes.io/component: database
+        app.kubernetes.io/part-of: todo-app
+      annotations:
+        # ---- VCF Secret Store injection (Vault Injector add-on) ----
+        vault.hashicorp.com/agent-inject: "true"
+        vault.hashicorp.com/role: "${VAULT_ROLE}"
+        vault.hashicorp.com/auth-path: "auth/kubernetes-${VKS_NAMESPACE}-${VKS_CLUSTER}"
+        # Postgres reads credentials only at startup: init container only, no sidecar
+        vault.hashicorp.com/agent-pre-populate-only: "true"
+        vault.hashicorp.com/agent-inject-secret-db-username: "secret/data/${VKS_NAMESPACE}/${VKS_CLUSTER}-todo-db-creds"
+        vault.hashicorp.com/agent-inject-template-db-username: |
+          {{- with secret "secret/data/${VKS_NAMESPACE}/${VKS_CLUSTER}-todo-db-creds" -}}
+          {{ .Data.data.username }}
+          {{- end -}}
+        vault.hashicorp.com/agent-inject-secret-db-password: "secret/data/${VKS_NAMESPACE}/${VKS_CLUSTER}-todo-db-creds"
+        vault.hashicorp.com/agent-inject-template-db-password: |
+          {{- with secret "secret/data/${VKS_NAMESPACE}/${VKS_CLUSTER}-todo-db-creds" -}}
+          {{ .Data.data.password }}
+          {{- end -}}
+        vault.hashicorp.com/agent-inject-perms-db-username: "0440"
+        vault.hashicorp.com/agent-inject-perms-db-password: "0440"
+        vault.hashicorp.com/agent-run-as-group: "70"
+    spec:
+      serviceAccountName: todo-db
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70          # "postgres" user in the alpine image
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: todos
+            - name: POSTGRES_USER_FILE
+              value: /vault/secrets/db-username
+            - name: POSTGRES_PASSWORD_FILE
+              value: /vault/secrets/db-password
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata   # subdir avoids lost+found
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -h 127.0.0.1 -p 5432 -d todos -U \"$(cat /vault/secrets/db-username)\""]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -h 127.0.0.1 -p 5432"]
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: run
+              mountPath: /var/run/postgresql
+            # Long-lived SA token at the standard path; the injector reuses it
+            # for the agent's Secret Store login (per VCF docs).
+            - name: sa-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+      volumes:
+        - name: run
+          emptyDir: {}
+        - name: sa-token
+          secret:
+            secretName: todo-db-token
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: ${STORAGE_CLASS}
+        resources:
+          requests:
+            storage: 2Gi

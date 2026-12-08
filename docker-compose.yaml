@@ -1,0 +1,45 @@
+# Local development only. Mimics the VKS layout: credentials are mounted as
+# files at /vault/secrets (the same path the Vault Agent uses on VKS), so the
+# app code path is identical. Do NOT use local-secrets/ values anywhere real.
+#
+#   docker compose up --build
+#   open http://localhost:8080
+
+services:
+  todo-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: todos
+      POSTGRES_USER_FILE: /vault/secrets/db-username
+      POSTGRES_PASSWORD_FILE: /vault/secrets/db-password
+    volumes:
+      - ./local-secrets:/vault/secrets:ro
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -d todos -U $$(cat /vault/secrets/db-username)"]
+      interval: 5s
+      retries: 10
+
+  todo-backend:
+    build: ./backend
+    environment:
+      DB_HOST: todo-db
+      DB_NAME: todos
+      SECRETS_DIR: /vault/secrets
+    volumes:
+      - ./local-secrets:/vault/secrets:ro
+    depends_on:
+      todo-db:
+        condition: service_healthy
+
+  todo-frontend:
+    build: ./frontend
+    environment:
+      BACKEND_URL: http://todo-backend:8000
+    ports:
+      - "8080:8080"
+    depends_on:
+      - todo-backend
+
+volumes:
+  db-data:

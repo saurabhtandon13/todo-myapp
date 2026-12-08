@@ -1,0 +1,95 @@
+# -----------------------------------------------------------------------------
+# Frontend: static UI + /api reverse proxy. Exposed with a LoadBalancer
+# Service (served by NSX / VCF load balancer / Avi on VKS).
+# Swap to ClusterIP + Ingress/Gateway if you front it with Contour etc.
+# -----------------------------------------------------------------------------
+apiVersion: v1
+kind: Service
+metadata:
+  name: todo-frontend
+  namespace: todo-app
+  labels:
+    app.kubernetes.io/name: todo-frontend
+    app.kubernetes.io/part-of: todo-app
+spec:
+  type: LoadBalancer
+  selector:
+    app.kubernetes.io/name: todo-frontend
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: todo-frontend
+  namespace: todo-app
+  labels:
+    app.kubernetes.io/name: todo-frontend
+    app.kubernetes.io/component: web
+    app.kubernetes.io/part-of: todo-app
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: todo-frontend
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: todo-frontend
+        app.kubernetes.io/component: web
+        app.kubernetes.io/part-of: todo-app
+    spec:
+      serviceAccountName: todo-frontend
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: frontend
+          image: ${REGISTRY}/todo-frontend:${IMAGE_TAG}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: BACKEND_URL
+              value: http://todo-backend.todo-app.svc.cluster.local:8000
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            # writable paths nginx needs when the root FS is read-only
+            - name: nginx-conf
+              mountPath: /etc/nginx/conf.d
+            - name: nginx-tmp
+              mountPath: /tmp
+      volumes:
+        - name: nginx-conf
+          emptyDir: {}
+        - name: nginx-tmp
+          emptyDir: {}
